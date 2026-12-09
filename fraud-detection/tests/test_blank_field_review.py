@@ -188,7 +188,7 @@ def test_review_section_is_printed_in_report(tmp_path, capsys):
         pd.read_csv(SAMPLE_DATA_DIR / f"{name}.csv").to_csv(tmp_path / f"{name}.csv", index=False)
 
     with pytest.warns(DataQualityWarning, match="blank values found"):
-        main(tmp_path)
+        main(tmp_path, tmp_path / "output")
     review_section = capsys.readouterr().out.split("Needs human review")[1]
     assert "50010" in review_section
     assert "could be medium if filled in" in review_section

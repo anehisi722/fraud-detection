@@ -9,3 +9,14 @@ pip install -r requirements.txt
 python src/analyze_fraud.py
 pytest
 ```
+
+## Output
+
+Each run prints the risk report and saves the items that need a person to
+check to `output/review_queue.csv` (replaced on every run; headers only when
+nothing needs review). Each row has a `review_type`, the `transaction_id`
+and plain-English `details`:
+
+- **blank risk fields**: missing data that could raise the transaction's risk label
+- **possible duplicate chargeback**: same transaction and amount, no way to tell
+  whether it is one chargeback or two

@@ -74,8 +74,8 @@ def test_sample_data_loads_without_data_quality_warnings():
     load_inputs(SAMPLE_DATA_DIR)
 
 
-def test_report_runs_and_prints_both_sections(capsys):
-    main(SAMPLE_DATA_DIR)
+def test_report_runs_and_prints_both_sections(capsys, tmp_path):
+    main(SAMPLE_DATA_DIR, tmp_path)
     output = capsys.readouterr().out
     assert "Top 10 scored transactions" in output
     assert "Risk summary" in output

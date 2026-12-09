@@ -21,6 +21,8 @@ from risk_rules import LABEL_RANK, WORST_CASE_VALUES, label_risk, score_transact
 
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
+OUTPUT_DIR = Path(__file__).resolve().parents[1] / "output"
+REVIEW_QUEUE_FILE = "review_queue.csv"
 
 
 def load_inputs(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -231,7 +233,19 @@ def format_summary(summary: pd.DataFrame) -> pd.DataFrame:
     return display
 
 
-def main(data_dir: Path = DATA_DIR) -> None:
+def save_review_queue(queue: pd.DataFrame, output_dir: Path = OUTPUT_DIR) -> Path:
+    """Save the review queue as a CSV, replacing the previous run's file.
+
+    The file is written even when the queue is empty (headers only), so a
+    stale list from an earlier run is never mistaken for the current one.
+    """
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / REVIEW_QUEUE_FILE
+    queue.to_csv(path, index=False)
+    return path
+
+
+def main(data_dir: Path = DATA_DIR, output_dir: Path = OUTPUT_DIR) -> None:
     accounts, transactions, chargebacks = load_inputs(data_dir)
     scored = score_transactions(transactions, accounts)
 
@@ -264,6 +278,9 @@ def main(data_dir: Path = DATA_DIR) -> None:
         print("None: no blank risk fields that could change a label, and no possible duplicate chargebacks.")
     else:
         print(queue.to_string(index=False))
+
+    path = save_review_queue(queue, output_dir)
+    print(f"\nReview queue saved to {path} ({len(queue)} item(s))")
 
 
 if __name__ == "__main__":
