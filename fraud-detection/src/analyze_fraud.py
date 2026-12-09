@@ -27,30 +27,66 @@ def score_transactions(transactions: pd.DataFrame, accounts: pd.DataFrame) -> pd
     return model_frame
 
 
+RISK_LABEL_ORDER = ["high", "medium", "low"]
+
+
 def summarize_results(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.DataFrame:
+    """Summarize each risk label: volume, fraud caught, and fraud loss dollars.
+
+    Always returns one row per label (high, medium, low), in that order,
+    so an empty label shows as zeros instead of disappearing.
+    """
+    frame = scored.copy()
+
+    # One loss amount per transaction, so a repeated chargeback row is never
+    # double counted.
+    loss_by_tx = chargebacks.groupby("transaction_id")["loss_amount_usd"].sum()
+    frame["is_chargeback"] = frame["transaction_id"].isin(loss_by_tx.index).astype(int)
+    frame["fraud_loss_usd"] = frame["transaction_id"].map(loss_by_tx).fillna(0.0)
+
     summary = (
-        scored.groupby("risk_label", as_index=False)
+        frame.groupby("risk_label")
         .agg(
             transactions=("transaction_id", "count"),
             total_amount_usd=("amount_usd", "sum"),
             avg_amount_usd=("amount_usd", "mean"),
+            chargebacks=("is_chargeback", "sum"),
+            fraud_loss_usd=("fraud_loss_usd", "sum"),
         )
-        .sort_values("risk_label")
+        .reindex(RISK_LABEL_ORDER)
     )
 
-    known_fraud = scored.merge(chargebacks[["transaction_id"]], on="transaction_id", how="left", indicator=True)
-    known_fraud["is_chargeback"] = (known_fraud["_merge"] == "both").astype(int)
+    count_columns = ["transactions", "total_amount_usd", "chargebacks", "fraud_loss_usd"]
+    summary[count_columns] = summary[count_columns].fillna(0)
+    summary[["transactions", "chargebacks"]] = summary[["transactions", "chargebacks"]].astype(int)
+    summary["avg_amount_usd"] = summary["avg_amount_usd"].fillna(0.0)
 
-    fraud_by_label = (
-        known_fraud.groupby("risk_label", as_index=False)
-        .agg(
-            chargebacks=("is_chargeback", "sum")
-        )
+    # Of the transactions in this label, what share turned out to be fraud?
+    summary["chargeback_rate"] = (
+        summary["chargebacks"] / summary["transactions"].where(summary["transactions"] > 0)
+    ).fillna(0.0)
+
+    # Of all fraud, what share did this label catch (by count and by dollars)?
+    total_chargebacks = summary["chargebacks"].sum()
+    total_loss = summary["fraud_loss_usd"].sum()
+    summary["share_of_fraud_caught"] = (
+        summary["chargebacks"] / total_chargebacks if total_chargebacks else 0.0
+    )
+    summary["share_of_fraud_loss_usd"] = (
+        summary["fraud_loss_usd"] / total_loss if total_loss else 0.0
     )
 
-    summary = summary.merge(fraud_by_label, on="risk_label", how="left")
-    summary["chargeback_rate"] = summary["chargebacks"] / summary["transactions"]
-    return summary
+    return summary.rename_axis("risk_label").reset_index()
+
+
+def format_summary(summary: pd.DataFrame) -> pd.DataFrame:
+    """Format the summary for business readers: dollars and percentages."""
+    display = summary.copy()
+    for column in ["total_amount_usd", "avg_amount_usd", "fraud_loss_usd"]:
+        display[column] = display[column].map("${:,.2f}".format)
+    for column in ["chargeback_rate", "share_of_fraud_caught", "share_of_fraud_loss_usd"]:
+        display[column] = display[column].map("{:.0%}".format)
+    return display
 
 
 def main() -> None:
@@ -78,7 +114,7 @@ def main() -> None:
     )
 
     print("\nRisk summary\n")
-    print(summarize_results(scored, chargebacks).to_string(index=False))
+    print(format_summary(summarize_results(scored, chargebacks)).to_string(index=False))
 
 
 if __name__ == "__main__":
