@@ -4,6 +4,21 @@ from typing import Dict
 
 HIGH_RISK_MERCHANT_CATEGORIES = {"gift_cards", "crypto"}
 
+# The riskiest possible value of each field that can add risk points. Used to
+# ask "if this blank field were filled in, how high could the score go?"
+# (Blank account age or KYC level already gets no trusted-account discount.)
+WORST_CASE_VALUES = {
+    "device_risk_score": 100,
+    "is_international": 1,
+    "amount_usd": 1_000_000,
+    "velocity_24h": 1_000,
+    "failed_logins_24h": 1_000,
+    "prior_chargebacks": 1_000,
+    "merchant_category": "gift_cards",
+}
+
+LABEL_RANK = {"low": 0, "medium": 1, "high": 2}
+
 
 def score_transaction(tx: Dict) -> int:
     """Return a simple fraud risk score from 0 to 100."""

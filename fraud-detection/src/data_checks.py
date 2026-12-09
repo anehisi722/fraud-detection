@@ -145,3 +145,58 @@ def clean_chargebacks(chargebacks: pd.DataFrame) -> pd.DataFrame:
     # Duplicates and blank losses are handled in summarize_results, which
     # knows each transaction's purchase amount.
     return df
+
+
+# How each chargeback row is treated when totalling fraud losses.
+UNIQUE = "unique"                          # counted
+DUPLICATE = "duplicate"                    # a copy of a counted row: not counted
+POSSIBLE_DUPLICATE = "possible_duplicate"  # not counted, sent for human review
+
+
+def classify_chargeback_duplicates(chargebacks: pd.DataFrame) -> pd.DataFrame:
+    """Label each chargeback row unique, duplicate or possible_duplicate.
+
+    Only rows for the same transaction AND the same loss amount can be
+    duplicates. The first such row is always unique. For each later one:
+
+    1. If a chargeback_id is given, a new ID is a separate chargeback
+       (unique) and a repeated ID is a duplicate.
+    2. Otherwise a row identical to an earlier one (ignoring the date), or
+       with the same chargeback_reason, is the same chargeback re-sent.
+    3. Otherwise it cannot be told apart: possible_duplicate. It is not
+       counted, so losses are never overstated, but a person should check it.
+    """
+    # Fresh row numbers, so marking one row never touches another that
+    # happens to share its index (e.g. after combining two files).
+    df = chargebacks.reset_index(drop=True)
+    df["_key"] = normalize_id(df["transaction_id"])
+    df["duplicate_status"] = UNIQUE
+
+    has_id = "chargeback_id" in df.columns
+    has_reason = "chargeback_reason" in df.columns
+    compare = [c for c in df.columns if c not in ("chargeback_date", "duplicate_status")]
+
+    for _, group in df.groupby(["_key", "loss_amount_usd"], dropna=False, sort=False):
+        seen_ids, seen_reasons, seen_rows = set(), set(), []
+        for index, row in group.iterrows():
+            row_id = row["chargeback_id"] if has_id else None
+            reason = row["chargeback_reason"] if has_reason else None
+            content = tuple(row[compare].astype("string").fillna(""))
+
+            if not seen_rows:
+                status = UNIQUE
+            elif has_id and pd.notna(row_id):
+                status = DUPLICATE if row_id in seen_ids else UNIQUE
+            elif content in seen_rows or (pd.notna(reason) and reason in seen_reasons):
+                status = DUPLICATE
+            else:
+                status = POSSIBLE_DUPLICATE
+
+            df.at[index, "duplicate_status"] = status
+            if pd.notna(row_id):
+                seen_ids.add(row_id)
+            if pd.notna(reason):
+                seen_reasons.add(reason)
+            seen_rows.append(content)
+
+    return df.drop(columns="_key")

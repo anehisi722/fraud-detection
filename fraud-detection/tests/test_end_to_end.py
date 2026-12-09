@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from analyze_fraud import load_inputs, main, score_transactions, summarize_results
+from analyze_fraud import build_review_queue, load_inputs, main, score_transactions, summarize_results
 
 SAMPLE_DATA_DIR = Path(__file__).resolve().parent / "fixtures" / "sample_data"
 
@@ -80,3 +80,11 @@ def test_report_runs_and_prints_both_sections(capsys):
     assert "Top 10 scored transactions" in output
     assert "Risk summary" in output
     assert "$4,854.98" in output
+    assert "Needs human review" in output
+    assert "None: no blank risk fields" in output
+
+
+def test_sample_data_needs_no_human_review(pipeline):
+    _, chargebacks, scored, _ = pipeline
+    assert (scored["review_status"] == "ok").all()
+    assert build_review_queue(scored, chargebacks).empty

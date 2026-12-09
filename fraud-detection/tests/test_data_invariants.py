@@ -68,3 +68,11 @@ def test_rates_and_shares_are_valid(pipeline):
         assert summary["share_of_fraud_caught"].sum() == pytest.approx(1.0)
     if summary["fraud_loss_usd"].sum() > 0:
         assert summary["share_of_fraud_loss_usd"].sum() == pytest.approx(1.0)
+
+
+def test_blank_field_review_is_consistent(pipeline):
+    _, _, scored, _ = pipeline
+    assert set(scored["review_status"]) <= {"ok", "blank_no_impact", "needs_review"}
+    assert (scored["worst_case_score"] >= scored["risk_score"]).all()
+    # "ok" exactly when nothing is blank
+    assert ((scored["blank_risk_fields"] == "") == (scored["review_status"] == "ok")).all()

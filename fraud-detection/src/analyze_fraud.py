@@ -7,14 +7,17 @@ import pandas as pd
 import warnings
 
 from data_checks import (
+    POSSIBLE_DUPLICATE,
+    UNIQUE,
     DataQualityWarning,
+    classify_chargeback_duplicates,
     clean_accounts,
     clean_chargebacks,
     clean_transactions,
     normalize_id,
 )
 from features import build_model_frame
-from risk_rules import label_risk, score_transaction
+from risk_rules import LABEL_RANK, WORST_CASE_VALUES, label_risk, score_transaction
 
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
@@ -35,7 +38,85 @@ def score_transactions(transactions: pd.DataFrame, accounts: pd.DataFrame) -> pd
         lambda row: score_transaction(row.to_dict()), axis=1
     )
     model_frame["risk_label"] = model_frame["risk_score"].apply(label_risk)
-    return model_frame
+    return _classify_blank_risk_fields(model_frame)
+
+
+# review_status values for blank risk fields
+REVIEW_OK = "ok"                            # no blank risk fields
+REVIEW_NO_IMPACT = "blank_no_impact"        # blanks cannot change the label
+REVIEW_NEEDED = "needs_review"              # blanks could be hiding risk
+
+
+def _classify_blank_risk_fields(frame: pd.DataFrame) -> pd.DataFrame:
+    """Flag transactions whose blank risk fields could be hiding risk.
+
+    Each transaction is re-scored with every blank risk field set to its
+    riskiest possible value. If that worst-case label is higher than the
+    actual label, a person should fill in the missing data.
+    """
+    fields = [f for f in WORST_CASE_VALUES if f in frame.columns]
+    records = frame.to_dict("records")
+    blanks = [[f for f in fields if pd.isna(r[f])] for r in records]
+    worst_scores = [
+        score_transaction({**r, **{f: WORST_CASE_VALUES[f] for f in b}})
+        for r, b in zip(records, blanks)
+    ]
+    worst_labels = [label_risk(score) for score in worst_scores]
+
+    statuses = []
+    for b, label, worst in zip(blanks, frame["risk_label"], worst_labels):
+        if not b:
+            statuses.append(REVIEW_OK)
+        elif LABEL_RANK[worst] > LABEL_RANK[label]:
+            statuses.append(REVIEW_NEEDED)
+        else:
+            statuses.append(REVIEW_NO_IMPACT)
+
+    frame["blank_risk_fields"] = [", ".join(b) for b in blanks]
+    frame["worst_case_score"] = pd.Series(worst_scores, index=frame.index, dtype=int)
+    frame["worst_case_label"] = pd.Series(worst_labels, index=frame.index, dtype=object)
+    frame["review_status"] = pd.Series(statuses, index=frame.index, dtype=object)
+    return frame
+
+
+def build_review_queue(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.DataFrame:
+    """List everything a person should check, with a plain-English reason."""
+    rows = []
+
+    needs_review = scored[scored["review_status"] == REVIEW_NEEDED]
+    for _, tx in needs_review.iterrows():
+        rows.append(
+            {
+                "review_type": "blank risk fields",
+                "transaction_id": tx["transaction_id"],
+                "details": (
+                    f"Blank: {tx['blank_risk_fields']}. Labelled {tx['risk_label']}, "
+                    f"but could be {tx['worst_case_label']} if filled in."
+                ),
+            }
+        )
+
+    cb = classify_chargeback_duplicates(chargebacks)
+    cb["_key"] = normalize_id(cb["transaction_id"])
+    scored_ids = set(normalize_id(scored["transaction_id"]))
+    possible = cb[(cb["duplicate_status"] == POSSIBLE_DUPLICATE) & cb["_key"].isin(scored_ids)]
+    for _, row in possible.iterrows():
+        same = cb[(cb["_key"] == row["_key"]) & (cb["loss_amount_usd"] == row["loss_amount_usd"])]
+        reasons = sorted(same.get("chargeback_reason", pd.Series(dtype=str)).dropna().unique())
+        rows.append(
+            {
+                "review_type": "possible duplicate chargeback",
+                "transaction_id": row["_key"],
+                "details": (
+                    f"{len(same)} chargebacks of ${row['loss_amount_usd']:,.2f} with no "
+                    f"chargeback ID to tell them apart"
+                    + (f" (reasons: {', '.join(reasons)})" if reasons else "")
+                    + ". Counted once; confirm whether they are separate."
+                ),
+            }
+        )
+
+    return pd.DataFrame(rows, columns=["review_type", "transaction_id", "details"])
 
 
 RISK_LABEL_ORDER = ["high", "medium", "low"]
@@ -44,13 +125,22 @@ RISK_LABEL_ORDER = ["high", "medium", "low"]
 def _fraud_loss_by_transaction(frame: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.Series:
     """Fraud loss in dollars for each row of frame (0 when no chargeback).
 
-    - A chargeback re-sent with the same transaction and amount counts once,
-      even if other details (such as the date) changed.
+    - Duplicate chargebacks count once (see classify_chargeback_duplicates).
+      Possible duplicates are not counted and are flagged for human review.
     - A blank loss amount is assumed to be the full purchase amount.
     - The loss on a transaction is never more than its purchase amount.
     """
-    cb = chargebacks.assign(_key=normalize_id(chargebacks["transaction_id"]))
-    cb = cb.drop_duplicates(subset=["_key", "loss_amount_usd"])
+    cb = classify_chargeback_duplicates(chargebacks)
+    cb["_key"] = normalize_id(cb["transaction_id"])
+    possible = cb["duplicate_status"] == POSSIBLE_DUPLICATE
+    if possible.any():
+        warnings.warn(
+            f"{int(possible.sum())} chargeback(s) may be duplicates (same transaction "
+            f"and amount, no way to tell them apart); counted once, please review: "
+            f"{sorted(cb.loc[possible, '_key'].tolist())}",
+            DataQualityWarning,
+        )
+    cb = cb[cb["duplicate_status"] == UNIQUE]
 
     matched = cb["_key"].isin(frame["_key"])
     if len(cb) and len(frame) and not matched.any():
@@ -167,6 +257,13 @@ def main(data_dir: Path = DATA_DIR) -> None:
 
     print("\nRisk summary\n")
     print(format_summary(summarize_results(scored, chargebacks)).to_string(index=False))
+
+    print("\nNeeds human review\n")
+    queue = build_review_queue(scored, chargebacks)
+    if queue.empty:
+        print("None: no blank risk fields that could change a label, and no possible duplicate chargebacks.")
+    else:
+        print(queue.to_string(index=False))
 
 
 if __name__ == "__main__":
