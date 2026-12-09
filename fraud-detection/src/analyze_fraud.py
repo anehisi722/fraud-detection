@@ -23,6 +23,8 @@ from risk_rules import LABEL_RANK, WORST_CASE_VALUES, label_risk, score_transact
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 OUTPUT_DIR = Path(__file__).resolve().parents[1] / "output"
 REVIEW_QUEUE_FILE = "review_queue.csv"
+QUEUE_COLUMNS = ["review_type", "transaction_id", "details"]
+REVIEWER_COLUMNS = ["decision", "notes"]
 
 
 def load_inputs(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -118,7 +120,9 @@ def build_review_queue(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.Da
             }
         )
 
-    return pd.DataFrame(rows, columns=["review_type", "transaction_id", "details"])
+    # Several possible duplicates of one chargeback produce identical items;
+    # list each only once.
+    return pd.DataFrame(rows, columns=QUEUE_COLUMNS).drop_duplicates(ignore_index=True)
 
 
 RISK_LABEL_ORDER = ["high", "medium", "low"]
@@ -234,15 +238,42 @@ def format_summary(summary: pd.DataFrame) -> pd.DataFrame:
 
 
 def save_review_queue(queue: pd.DataFrame, output_dir: Path = OUTPUT_DIR) -> Path:
-    """Save the review queue as a CSV, replacing the previous run's file.
+    """Save the review queue as a CSV, with decision and notes columns for reviewers.
 
+    The file is rebuilt on every run, so items that are no longer flagged
+    drop off. Reviewers' decisions and notes are carried over for any item
+    still in the queue (same review type, transaction and details); if the
+    details change, the item is treated as new and needs a fresh review.
     The file is written even when the queue is empty (headers only), so a
     stale list from an earlier run is never mistaken for the current one.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / REVIEW_QUEUE_FILE
+
+    queue = queue[QUEUE_COLUMNS].astype(str)
+    previous = _previous_decisions(path)
+    queue = queue.merge(previous, on=QUEUE_COLUMNS, how="left")
+    queue[REVIEWER_COLUMNS] = queue[REVIEWER_COLUMNS].fillna("")
+
     queue.to_csv(path, index=False)
     return path
+
+
+def _previous_decisions(path: Path) -> pd.DataFrame:
+    """Decisions and notes reviewers entered in the last saved file, if any."""
+    empty = pd.DataFrame(columns=QUEUE_COLUMNS + REVIEWER_COLUMNS, dtype=str)
+    if not path.exists():
+        return empty
+    previous = pd.read_csv(path, dtype=str, keep_default_na=False)
+    if not set(QUEUE_COLUMNS) <= set(previous.columns):
+        return empty
+    for column in REVIEWER_COLUMNS:
+        if column not in previous.columns:
+            previous[column] = ""
+    previous = previous[QUEUE_COLUMNS + REVIEWER_COLUMNS]
+    # Only keep rows where a reviewer actually wrote something.
+    entered = (previous["decision"].str.strip() != "") | (previous["notes"].str.strip() != "")
+    return previous[entered].drop_duplicates(subset=QUEUE_COLUMNS, keep="last")
 
 
 def main(data_dir: Path = DATA_DIR, output_dir: Path = OUTPUT_DIR) -> None:

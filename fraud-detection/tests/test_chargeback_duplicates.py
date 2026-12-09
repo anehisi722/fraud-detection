@@ -196,3 +196,14 @@ def test_possible_duplicate_for_unscored_transaction_is_not_queued():
         {"transaction_id": 999, "chargeback_reason": "card_not_present", "loss_amount_usd": 300.0},
     ])
     assert build_review_queue(_scored(), cb).empty
+
+
+def test_several_possible_duplicates_of_one_chargeback_are_queued_once():
+    cb = _cb([
+        {"transaction_id": 1, "chargeback_reason": "fraud_claim", "loss_amount_usd": 300.0},
+        {"transaction_id": 1, "chargeback_reason": "card_not_present", "loss_amount_usd": 300.0},
+        {"transaction_id": 1, "chargeback_reason": "friendly_fraud", "loss_amount_usd": 300.0},
+    ])
+    queue = build_review_queue(_scored(), cb)
+    assert len(queue) == 1
+    assert "3 chargebacks of $300.00" in queue.iloc[0]["details"]
