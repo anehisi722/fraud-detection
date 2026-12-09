@@ -75,3 +75,60 @@ def test_known_fraud_pattern_is_high_risk():
     score = score_transaction(tx)
     assert score == 100
     assert label_risk(score) == "high"
+
+
+def test_high_risk_merchant_category_adds_risk():
+    assert score_transaction(_baseline_tx(merchant_category="gift_cards")) == 10
+    assert score_transaction(_baseline_tx(merchant_category="crypto")) == 10
+    assert score_transaction(_baseline_tx(merchant_category="grocery")) == 0
+
+
+def test_missed_fraud_case_50008_is_now_high_risk():
+    # $620 gift card, device risk 68, international, 5 purchases, 3 failed
+    # logins, 31-day basic account. Previously scored 50 ("medium").
+    tx = _baseline_tx(
+        device_risk_score=68,
+        is_international=1,
+        amount_usd=620,
+        velocity_24h=5,
+        failed_logins_24h=3,
+        merchant_category="gift_cards",
+        kyc_level="basic",
+        account_age_days=31,
+    )
+    assert label_risk(score_transaction(tx)) == "high"
+
+
+def test_established_verified_account_reduces_risk():
+    trusted = _baseline_tx(amount_usd=1200, kyc_level="full", account_age_days=900)
+    new_account = _baseline_tx(amount_usd=1200, kyc_level="full", account_age_days=60)
+    basic_kyc = _baseline_tx(amount_usd=1200, kyc_level="basic", account_age_days=900)
+    assert score_transaction(trusted) == 15
+    assert score_transaction(new_account) == 25
+    assert score_transaction(basic_kyc) == 25
+
+
+def test_large_purchase_by_trusted_customer_is_low_risk():
+    # Mirrors transactions 50005/50018: $2,400 domestic travel purchase by a
+    # 900-day, fully verified account. Previously scored 35 ("medium").
+    tx = _baseline_tx(
+        amount_usd=2400,
+        device_risk_score=55,
+        merchant_category="travel",
+        kyc_level="full",
+        account_age_days=900,
+    )
+    assert label_risk(score_transaction(tx)) == "low"
+
+
+def test_trusted_account_with_strong_warning_signs_is_still_high_risk():
+    # An account takeover on a trusted account must not be waved through.
+    tx = _baseline_tx(
+        device_risk_score=81,
+        is_international=1,
+        velocity_24h=6,
+        failed_logins_24h=5,
+        kyc_level="full",
+        account_age_days=900,
+    )
+    assert label_risk(score_transaction(tx)) == "high"
