@@ -4,6 +4,15 @@ from pathlib import Path
 
 import pandas as pd
 
+import warnings
+
+from data_checks import (
+    DataQualityWarning,
+    clean_accounts,
+    clean_chargebacks,
+    clean_transactions,
+    normalize_id,
+)
 from features import build_model_frame
 from risk_rules import label_risk, score_transaction
 
@@ -11,10 +20,12 @@ from risk_rules import label_risk, score_transaction
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
 
-def load_inputs() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    accounts = pd.read_csv(DATA_DIR / "accounts.csv")
-    transactions = pd.read_csv(DATA_DIR / "transactions.csv")
-    chargebacks = pd.read_csv(DATA_DIR / "chargebacks.csv")
+def load_inputs(data_dir: Path = DATA_DIR) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    # Read everything as text and let the data checks convert it, so pandas
+    # never guesses a different type for the same ID in different files.
+    accounts = clean_accounts(pd.read_csv(data_dir / "accounts.csv", dtype=str))
+    transactions = clean_transactions(pd.read_csv(data_dir / "transactions.csv", dtype=str))
+    chargebacks = clean_chargebacks(pd.read_csv(data_dir / "chargebacks.csv", dtype=str))
     return accounts, transactions, chargebacks
 
 
@@ -30,6 +41,50 @@ def score_transactions(transactions: pd.DataFrame, accounts: pd.DataFrame) -> pd
 RISK_LABEL_ORDER = ["high", "medium", "low"]
 
 
+def _fraud_loss_by_transaction(frame: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.Series:
+    """Fraud loss in dollars for each row of frame (0 when no chargeback).
+
+    - A chargeback re-sent with the same transaction and amount counts once,
+      even if other details (such as the date) changed.
+    - A blank loss amount is assumed to be the full purchase amount.
+    - The loss on a transaction is never more than its purchase amount.
+    """
+    cb = chargebacks.assign(_key=normalize_id(chargebacks["transaction_id"]))
+    cb = cb.drop_duplicates(subset=["_key", "loss_amount_usd"])
+
+    matched = cb["_key"].isin(frame["_key"])
+    if len(cb) and len(frame) and not matched.any():
+        warnings.warn(
+            f"None of the {len(cb)} chargeback(s) match a scored transaction. "
+            f"Check that transaction IDs use the same format in both files.",
+            DataQualityWarning,
+        )
+    cb = cb[matched]
+
+    amount_by_key = frame.groupby("_key")["amount_usd"].first()
+    blank = cb["loss_amount_usd"].isna()
+    if blank.any():
+        warnings.warn(
+            f"{int(blank.sum())} chargeback(s) have a blank loss amount; using the "
+            f"purchase amount instead: {sorted(cb.loc[blank, '_key'].tolist())}",
+            DataQualityWarning,
+        )
+    loss = cb["loss_amount_usd"].fillna(cb["_key"].map(amount_by_key))
+
+    loss_by_key = loss.groupby(cb["_key"]).sum()
+    over = loss_by_key > amount_by_key.reindex(loss_by_key.index)
+    if over.any():
+        warnings.warn(
+            f"{int(over.sum())} transaction(s) have chargeback losses above the "
+            f"purchase amount; capping at the purchase amount: "
+            f"{sorted(loss_by_key.index[over].tolist())}",
+            DataQualityWarning,
+        )
+        loss_by_key[over] = amount_by_key.reindex(loss_by_key.index)[over]
+
+    return frame["_key"].map(loss_by_key).fillna(0.0).astype(float)
+
+
 def summarize_results(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.DataFrame:
     """Summarize each risk label: volume, fraud caught, and fraud loss dollars.
 
@@ -37,12 +92,9 @@ def summarize_results(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.Dat
     so an empty label shows as zeros instead of disappearing.
     """
     frame = scored.copy()
-
-    # Drop exact duplicate chargeback rows first so a repeated row never
-    # doubles the loss; separate chargebacks on one transaction still add up.
-    loss_by_tx = chargebacks.drop_duplicates().groupby("transaction_id")["loss_amount_usd"].sum()
-    frame["is_chargeback"] = frame["transaction_id"].isin(loss_by_tx.index).astype(int)
-    frame["fraud_loss_usd"] = frame["transaction_id"].map(loss_by_tx).fillna(0.0)
+    frame["_key"] = normalize_id(frame["transaction_id"])
+    frame["fraud_loss_usd"] = _fraud_loss_by_transaction(frame, chargebacks)
+    frame["is_chargeback"] = frame["_key"].isin(normalize_id(chargebacks["transaction_id"])).astype(int)
 
     summary = (
         frame.groupby("risk_label")
@@ -89,8 +141,8 @@ def format_summary(summary: pd.DataFrame) -> pd.DataFrame:
     return display
 
 
-def main() -> None:
-    accounts, transactions, chargebacks = load_inputs()
+def main(data_dir: Path = DATA_DIR) -> None:
+    accounts, transactions, chargebacks = load_inputs(data_dir)
     scored = score_transactions(transactions, accounts)
 
     print("\nTop 10 scored transactions\n")

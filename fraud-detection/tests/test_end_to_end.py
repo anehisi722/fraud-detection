@@ -1,18 +1,24 @@
-"""Run the real pipeline on the real data files and check the business results.
+"""Run the full pipeline on the frozen sample data and check the business results.
 
 These tests catch regressions that unit tests on single rules can miss, such as
 a rule change that quietly drops a known fraud case out of the high-risk group.
-If the data files change on purpose, update the expected values here.
+They read tests/fixtures/sample_data, never data/, so replacing data/ with real
+files does not break them. Checks that must hold for any data live in
+test_data_invariants.py.
 """
+
+from pathlib import Path
 
 import pytest
 
 from analyze_fraud import load_inputs, main, score_transactions, summarize_results
 
+SAMPLE_DATA_DIR = Path(__file__).resolve().parent / "fixtures" / "sample_data"
+
 
 @pytest.fixture(scope="module")
 def pipeline():
-    accounts, transactions, chargebacks = load_inputs()
+    accounts, transactions, chargebacks = load_inputs(SAMPLE_DATA_DIR)
     scored = score_transactions(transactions, accounts)
     summary = summarize_results(scored, chargebacks)
     return transactions, chargebacks, scored, summary
@@ -47,8 +53,8 @@ def test_no_legitimate_transaction_is_high_risk(pipeline):
 def test_trusted_customer_large_purchases_are_low_risk(pipeline):
     _, _, scored, _ = pipeline
     labels = scored.set_index("transaction_id")["risk_label"]
-    assert labels[50005] == "low"
-    assert labels[50018] == "low"
+    assert labels["50005"] == "low"
+    assert labels["50018"] == "low"
 
 
 def test_summary_matches_expected_business_results(pipeline):
@@ -63,8 +69,13 @@ def test_summary_matches_expected_business_results(pipeline):
     assert summary["fraud_loss_usd"].sum() == pytest.approx(chargebacks["loss_amount_usd"].sum())
 
 
+def test_sample_data_loads_without_data_quality_warnings():
+    # filterwarnings = error in pytest.ini turns any warning into a failure.
+    load_inputs(SAMPLE_DATA_DIR)
+
+
 def test_report_runs_and_prints_both_sections(capsys):
-    main()
+    main(SAMPLE_DATA_DIR)
     output = capsys.readouterr().out
     assert "Top 10 scored transactions" in output
     assert "Risk summary" in output

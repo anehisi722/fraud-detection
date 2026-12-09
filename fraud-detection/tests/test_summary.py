@@ -2,6 +2,7 @@ import pandas as pd
 import pytest
 
 from analyze_fraud import format_summary, summarize_results
+from data_checks import DataQualityWarning
 
 
 def _scored():
@@ -154,6 +155,76 @@ def test_chargeback_for_unscored_transaction_is_ignored():
     summary = summarize_results(_scored(), chargebacks)
     assert summary["chargebacks"].sum() == 2
     assert summary["fraud_loss_usd"].sum() == 820.0
+
+
+def test_chargeback_resent_with_new_details_counts_once():
+    # The same chargeback reported twice (same transaction, same amount) with
+    # an updated date is one loss, not two.
+    chargebacks = pd.DataFrame(
+        {
+            "transaction_id": [1, 1, 4],
+            "chargeback_date": ["2026-03-15", "2026-03-20", "2026-03-15"],
+            "loss_amount_usd": [800.0, 800.0, 20.0],
+        }
+    )
+    summary = summarize_results(_scored(), chargebacks)
+    assert _row(summary, "high")["chargebacks"] == 1
+    assert _row(summary, "high")["fraud_loss_usd"] == 800.0
+
+
+def test_loss_is_capped_at_purchase_amount():
+    chargebacks = pd.DataFrame({"transaction_id": [1], "loss_amount_usd": [5000.0]})
+    with pytest.warns(DataQualityWarning, match=r"above the purchase amount.*'1'"):
+        summary = summarize_results(_scored(), chargebacks)
+    assert _row(summary, "high")["fraud_loss_usd"] == 1000.0
+
+
+def test_separate_chargebacks_adding_up_past_purchase_are_capped():
+    chargebacks = pd.DataFrame({"transaction_id": [1, 1], "loss_amount_usd": [800.0, 700.0]})
+    with pytest.warns(DataQualityWarning, match="above the purchase amount"):
+        summary = summarize_results(_scored(), chargebacks)
+    assert _row(summary, "high")["fraud_loss_usd"] == 1000.0
+
+
+def test_blank_loss_amount_uses_purchase_amount():
+    chargebacks = pd.DataFrame({"transaction_id": [1, 4], "loss_amount_usd": [None, 20.0]})
+    with pytest.warns(DataQualityWarning, match=r"blank loss amount.*'1'"):
+        summary = summarize_results(_scored(), chargebacks)
+    assert _row(summary, "high")["fraud_loss_usd"] == 1000.0
+    assert _row(summary, "high")["chargebacks"] == 1
+
+
+def test_ids_match_across_number_and_text_types():
+    chargebacks = _chargebacks().astype({"transaction_id": str})
+    summary = summarize_results(_scored(), chargebacks)
+    assert summary["chargebacks"].sum() == 2
+    assert summary["fraud_loss_usd"].sum() == 820.0
+
+
+def test_warns_when_no_chargeback_matches_any_transaction():
+    chargebacks = pd.DataFrame({"transaction_id": ["TX1", "TX4"], "loss_amount_usd": [800.0, 20.0]})
+    with pytest.warns(DataQualityWarning, match="None of the 2 chargeback"):
+        summary = summarize_results(_scored(), chargebacks)
+    assert summary["chargebacks"].sum() == 0
+
+
+def test_no_warning_when_there_are_no_transactions():
+    # A quiet day is not a data problem (filterwarnings = error would fail this).
+    summary = summarize_results(_scored().iloc[0:0], _chargebacks())
+    assert summary["transactions"].sum() == 0
+
+
+def test_chargeback_count_and_loss_always_agree():
+    # Every transaction counted as a chargeback has a positive loss, and every
+    # loss belongs to a transaction counted as a chargeback.
+    chargebacks = pd.DataFrame(
+        {"transaction_id": [1, 1, 4, 999], "loss_amount_usd": [800.0, 800.0, None, 50.0]}
+    )
+    with pytest.warns(DataQualityWarning):
+        summary = summarize_results(_scored(), chargebacks)
+    for label in ["high", "medium", "low"]:
+        row = _row(summary, label)
+        assert (row["chargebacks"] > 0) == (row["fraud_loss_usd"] > 0), label
 
 
 def test_no_chargebacks_does_not_crash():
