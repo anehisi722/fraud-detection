@@ -38,9 +38,9 @@ def summarize_results(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.Dat
     """
     frame = scored.copy()
 
-    # One loss amount per transaction, so a repeated chargeback row is never
-    # double counted.
-    loss_by_tx = chargebacks.groupby("transaction_id")["loss_amount_usd"].sum()
+    # Drop exact duplicate chargeback rows first so a repeated row never
+    # doubles the loss; separate chargebacks on one transaction still add up.
+    loss_by_tx = chargebacks.drop_duplicates().groupby("transaction_id")["loss_amount_usd"].sum()
     frame["is_chargeback"] = frame["transaction_id"].isin(loss_by_tx.index).astype(int)
     frame["fraud_loss_usd"] = frame["transaction_id"].map(loss_by_tx).fillna(0.0)
 

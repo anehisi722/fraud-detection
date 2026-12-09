@@ -1,3 +1,5 @@
+import pytest
+
 from risk_rules import label_risk, score_transaction
 
 
@@ -132,3 +134,82 @@ def test_trusted_account_with_strong_warning_signs_is_still_high_risk():
         account_age_days=900,
     )
     assert label_risk(score_transaction(tx)) == "high"
+
+
+# Every rule band, tested on both sides of each cut-off. Each row changes one
+# field on the zero-scoring baseline, so the score equals that rule's points.
+@pytest.mark.parametrize(
+    "field, value, expected_points",
+    [
+        ("device_risk_score", 39, 0),
+        ("device_risk_score", 40, 10),
+        ("device_risk_score", 69, 10),
+        ("device_risk_score", 70, 25),
+        ("is_international", 0, 0),
+        ("is_international", 1, 15),
+        ("amount_usd", 499.99, 0),
+        ("amount_usd", 500, 10),
+        ("amount_usd", 999.99, 10),
+        ("amount_usd", 1000, 25),
+        ("velocity_24h", 2, 0),
+        ("velocity_24h", 3, 5),
+        ("velocity_24h", 5, 5),
+        ("velocity_24h", 6, 20),
+        ("failed_logins_24h", 1, 0),
+        ("failed_logins_24h", 2, 10),
+        ("failed_logins_24h", 4, 10),
+        ("failed_logins_24h", 5, 20),
+        ("prior_chargebacks", 0, 0),
+        ("prior_chargebacks", 1, 5),
+        ("prior_chargebacks", 2, 20),
+        ("merchant_category", "travel", 0),
+        ("merchant_category", "gift_cards", 10),
+        ("merchant_category", "crypto", 10),
+    ],
+)
+def test_each_rule_band_and_cutoff(field, value, expected_points):
+    assert score_transaction(_baseline_tx(**{field: value})) == expected_points
+
+
+@pytest.mark.parametrize(
+    "kyc_level, account_age_days, expected",
+    [
+        ("full", 364, 25),   # one day short of established: no reduction
+        ("full", 365, 15),   # established and verified: -10
+        ("basic", 365, 25),  # old but not fully verified: no reduction
+    ],
+)
+def test_trusted_account_cutoff(kyc_level, account_age_days, expected):
+    tx = _baseline_tx(amount_usd=1000, kyc_level=kyc_level, account_age_days=account_age_days)
+    assert score_transaction(tx) == expected
+
+
+def test_missing_account_fields_get_no_trust_reduction():
+    # Callers that do not supply account details must not be given a discount.
+    assert score_transaction(_baseline_tx(amount_usd=1000)) == 25
+
+
+def test_score_is_capped_at_100():
+    tx = _baseline_tx(
+        device_risk_score=90,
+        is_international=1,
+        amount_usd=5000,
+        velocity_24h=10,
+        failed_logins_24h=10,
+        prior_chargebacks=5,
+        merchant_category="crypto",
+    )
+    assert score_transaction(tx) == 100
+
+
+def test_score_never_goes_below_zero():
+    tx = _baseline_tx(kyc_level="full", account_age_days=1000)
+    assert score_transaction(tx) == 0
+
+
+@pytest.mark.parametrize(
+    "score, expected_label",
+    [(0, "low"), (29, "low"), (30, "medium"), (59, "medium"), (60, "high"), (100, "high")],
+)
+def test_label_risk_boundaries(score, expected_label):
+    assert label_risk(score) == expected_label
